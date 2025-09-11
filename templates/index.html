@@ -1425,6 +1425,37 @@
                 showSuccess(`遊戲時長設定為 ${data.quarters} 季`);
             });
         }
+        // ===== 開發者暫停功能 =====
+        window.gamePause = function() {
+            if (socket && gameState.gameId) {
+                socket.emit('admin_command', {action: 'pause', game_id: gameState.gameId});
+                console.log('🛑 遊戲已暫停');
+            } else {
+                console.log('❌ 請先加入遊戲房間');
+            }
+        };
+
+        window.gameResume = function() {
+            if (socket && gameState.gameId) {
+                socket.emit('admin_command', {action: 'resume', game_id: gameState.gameId});
+                console.log('▶️ 遊戲已繼續');
+            } else {
+                console.log('❌ 請先加入遊戲房間');
+            }
+        };
+
+        window.gameToggle = function() {
+            if (socket && gameState.gameId) {
+                socket.emit('admin_command', {action: 'toggle', game_id: gameState.gameId});
+                console.log('🔄 切換遊戲暫停狀態');
+            } else {
+                console.log('❌ 請先加入遊戲房間');
+            }
+        };
+
+        // 簡化指令別名
+        window.stop = window.gamePause;
+        window.go = window.gameResume;
 
         function getCountryNameChinese(countryCode) {
             var mapping = {

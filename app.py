@@ -40,6 +40,8 @@ class GameState:
         self.scoring_enabled = False  # 是否啟用評分
         self.game_duration_quarters = 17  # 預設17季
         self.quarter_scores = {}  # 儲存每季度分數
+        self.pause_start_time = None  # 暫停開始時間
+        self.total_paused_time = 0    # 累計暫停時間
         
     def add_player(self, player_id, player_name, country_code):
         """添加玩家到遊戲"""
@@ -132,19 +134,38 @@ class GameState:
         
     def get_quarter_progress(self):
         """獲取當前季度進度"""
-        if not self.quarter_start_time or self.is_paused:
+        if not self.quarter_start_time:
             return 0.0
         
-        elapsed = time.time() - self.quarter_start_time
-        progress = min(elapsed / self.quarter_duration, 1.0)
+        if self.is_paused:
+            # 暫停時返回暫停前的進度
+            if self.pause_start_time:
+                elapsed = self.pause_start_time - self.quarter_start_time - self.total_paused_time
+            else:
+                elapsed = 0
+        else:
+            # 運行時扣除累計暫停時間
+            elapsed = time.time() - self.quarter_start_time - self.total_paused_time
+        
+        progress = min(max(elapsed / self.quarter_duration, 0.0), 1.0)
         return progress
+    
         
     def get_remaining_time(self):
         """獲取剩餘時間"""
-        if not self.quarter_start_time or self.is_paused:
+        if not self.quarter_start_time:
             return self.quarter_duration
         
-        elapsed = time.time() - self.quarter_start_time
+        if self.is_paused:
+            # 暫停時返回暫停前的剩餘時間
+            if self.pause_start_time:
+                elapsed = self.pause_start_time - self.quarter_start_time - self.total_paused_time
+            else:
+                elapsed = 0
+        else:
+            # 運行時扣除累計暫停時間
+            elapsed = time.time() - self.quarter_start_time - self.total_paused_time
+        
         remaining = max(0, self.quarter_duration - elapsed)
         return remaining
         
@@ -1341,6 +1362,59 @@ def on_set_game_duration(data):
         socketio.emit('game_duration_set', {
             'quarters': duration
         }, room=game_id)
+
+@socketio.on('admin_command')
+def on_admin_command(data):
+    """處理管理員指令"""
+    if request.sid not in players:
+        return
+        
+    player_info = players[request.sid]
+    if 'game_id' not in player_info:
+        emit('error', {'message': '請先加入遊戲房間'})
+        return
+        
+    game_id = player_info['game_id']
+    if game_id not in games:
+        emit('error', {'message': '遊戲房間不存在'})
+        return
+        
+    game = games[game_id]
+    action = data.get('action')
+    current_time = time.time()
+    
+    if action == 'pause':
+        if not game.is_paused and game.game_started:
+            game.is_paused = True
+            game.pause_start_time = current_time
+            socketio.emit('game_paused', {'paused': True}, room=game_id)
+            print(f"🛑 遊戲 {game_id} 已暫停")
+        
+    elif action == 'resume':
+        if game.is_paused and game.game_started:
+            game.is_paused = False
+            # 累計暫停時間
+            if game.pause_start_time:
+                game.total_paused_time += current_time - game.pause_start_time
+            game.pause_start_time = None
+            socketio.emit('game_paused', {'paused': False}, room=game_id)
+            print(f"▶️ 遊戲 {game_id} 已繼續，累計暫停時間: {game.total_paused_time:.1f}秒")
+        
+    elif action == 'toggle':
+        if game.game_started:
+            if game.is_paused:
+                # 恢復
+                game.is_paused = False
+                if game.pause_start_time:
+                    game.total_paused_time += current_time - game.pause_start_time
+                game.pause_start_time = None
+            else:
+                # 暫停
+                game.is_paused = True
+                game.pause_start_time = current_time
+            
+            socketio.emit('game_paused', {'paused': game.is_paused}, room=game_id)
+            print(f"🔄 遊戲 {game_id} 暫停狀態: {game.is_paused}")
 
 def get_policy_name(action_type):
     """獲取政策名稱"""
