@@ -42,7 +42,9 @@ class GameState:
         self.quarter_scores = {}  # 儲存每季度分數
         self.pause_start_time = None  # 暫停開始時間
         self.total_paused_time = 0    # 累計暫停時間
-        
+        # 新增：實時經濟監控系統
+        self.realtime_monitor = RealtimeEconomicMonitor()
+
     def add_player(self, player_id, player_name, country_code):
         """添加玩家到遊戲"""
         print(f"添加玩家: {player_name} ({country_code})")
@@ -918,6 +920,215 @@ class GameState:
             data['cash_distribution_cooldown'] -= 1
 
 
+# 簡化版實時經濟監控系統 - 專注GDP和股價
+
+class RealtimeEconomicMonitor:
+    """
+    專門針對實時更新的GDP和股價監控
+    防止季度內數字暴漲暴跌
+    """
+    
+    def __init__(self):
+        # 監控參數
+        self.enabled = True
+        self.intervention_strength = 0.2  # 干預強度 20%
+        
+        # 各國GDP、股價、通膨、失業率的安全範圍設定
+        self.safety_limits = {
+            'USA': {
+                'gdp_growth': {'warning_high': 4.5, 'warning_low': -2.0, 'emergency_high': 5.5, 'emergency_low': -2.0},
+                'stock_index': {'warning_high': 120, 'warning_low': 80, 'emergency_high': 125, 'emergency_low': 75},
+                'inflation': {'warning_high': 3.5, 'warning_low': 0.5, 'emergency_high': 6, 'emergency_low': -0.5},
+                'unemployment': {'warning_high': 7.0, 'warning_low': 3.0, 'emergency_high': 9.0, 'emergency_low': 2.0}
+            },
+            'CHN': {
+                'gdp_growth': {'warning_high': 8.0, 'warning_low': 2.0, 'emergency_high': 10.0, 'emergency_low': -1.0},
+                'stock_index': {'warning_high': 120, 'warning_low': 80, 'emergency_high': 125, 'emergency_low': 75},
+                'inflation': {'warning_high': 5, 'warning_low': 0.5, 'emergency_high': 7, 'emergency_low': -0.5},
+                'unemployment': {'warning_high': 8.0, 'warning_low': 3.5, 'emergency_high': 10.0, 'emergency_low': 2.5}
+            },
+            'JPN': {
+                'gdp_growth': {'warning_high': 3.0, 'warning_low': -2.0, 'emergency_high': 4.5, 'emergency_low': -3.0},
+                'stock_index': {'warning_high': 120, 'warning_low': 80, 'emergency_high': 125, 'emergency_low': 75},
+                'inflation': {'warning_high': 2.5, 'warning_low': -1.0, 'emergency_high': 3.5, 'emergency_low': -2.0},
+                'unemployment': {'warning_high': 4.5, 'warning_low': 2.0, 'emergency_high': 6.0, 'emergency_low': 1.5}
+            },
+            'TWN': {
+                'gdp_growth': {'warning_high': 6.0, 'warning_low': -2.0, 'emergency_high': 8.0, 'emergency_low': -3.0},
+                'stock_index': {'warning_high': 120, 'warning_low': 80, 'emergency_high': 125, 'emergency_low': 75},
+                'inflation': {'warning_high': 4.0, 'warning_low': 0.5, 'emergency_high': 6.0, 'emergency_low': -0.5},
+                'unemployment': {'warning_high': 6.0, 'warning_low': 2.5, 'emergency_high': 8.0, 'emergency_low': 2.0}
+            },
+            'BRA': {
+                'gdp_growth': {'warning_high': 7.0, 'warning_low': -2.0, 'emergency_high': 9.0, 'emergency_low': -4.0},
+                'stock_index': {'warning_high': 120, 'warning_low': 80, 'emergency_high': 125, 'emergency_low': 75},
+                'inflation': {'warning_high': 6.0, 'warning_low': 1.0, 'emergency_high': 7.0, 'emergency_low': -1.0},
+                'unemployment': {'warning_high': 14.0, 'warning_low': 8.0, 'emergency_high': 18.0, 'emergency_low': 6.0}
+            },
+            'SAU': {
+                'gdp_growth': {'warning_high': 8.0, 'warning_low': -1.0, 'emergency_high': 10.0, 'emergency_low': -3.0},
+                'stock_index': {'warning_high': 120, 'warning_low': 80, 'emergency_high': 125, 'emergency_low': 75},
+                'inflation': {'warning_high': 4.5, 'warning_low': 0.5, 'emergency_high': 7.0, 'emergency_low': -1.0},
+                'unemployment': {'warning_high': 9.0, 'warning_low': 4.0, 'emergency_high': 12.0, 'emergency_low': 2.5}
+            }
+        }
+        
+        # 記錄上次干預時間，避免頻繁干預
+        self.last_intervention_time = {}
+        self.intervention_cooldown = 1.0  # 1秒冷卻時間
+    
+    def check_and_correct_realtime(self, country_data, country_code, player_name="Unknown", current_time=None):
+        """
+        檢查並修正GDP、股價、通膨、失業率的實時數值
+        
+        Args:
+            country_data: 國家經濟數據
+            country_code: 國家代碼（用於選擇對應的限制）
+            player_name: 玩家名稱（用於日誌）
+            current_time: 當前時間（用於冷卻控制）
+        
+        Returns:
+            dict: 修正報告 {'gdp_correction': float, 'stock_correction': float, 'inflation_correction': float, 'unemployment_correction': float}
+        """
+        if not self.enabled:
+            return {'gdp_correction': 0, 'stock_correction': 0, 'inflation_correction': 0, 'unemployment_correction': 0}
+        
+        # 獲取該國家的限制設定
+        if country_code not in self.safety_limits:
+            # 如果沒有該國家的設定，使用美國的設定作為預設
+            country_limits = self.safety_limits['USA']
+        else:
+            country_limits = self.safety_limits[country_code]
+        
+        if current_time is None:
+            import time
+            current_time = time.time()
+        
+        corrections = {'gdp_correction': 0, 'stock_correction': 0, 'inflation_correction': 0, 'unemployment_correction': 0}
+        
+        # 檢查冷卻時間
+        if self._is_in_cooldown(player_name, current_time):
+            return corrections
+        
+        # GDP監控
+        gdp_correction = self._check_bounds(country_data['gdp_growth'], country_limits['gdp_growth'])
+        if gdp_correction != 0:
+            country_data['gdp_growth'] += gdp_correction
+            corrections['gdp_correction'] = gdp_correction
+            self._record_intervention(player_name, current_time)
+        
+        # 股價監控
+        stock_correction = self._check_bounds(country_data['stock_index'], country_limits['stock_index'])
+        if stock_correction != 0:
+            country_data['stock_index'] += stock_correction
+            corrections['stock_correction'] = stock_correction
+            self._record_intervention(player_name, current_time)
+        
+        # 通膨監控
+        inflation_correction = self._check_bounds(country_data['inflation'], country_limits['inflation'])
+        if inflation_correction != 0:
+            country_data['inflation'] += inflation_correction
+            corrections['inflation_correction'] = inflation_correction
+            self._record_intervention(player_name, current_time)
+        
+        # 失業率監控
+        unemployment_correction = self._check_bounds(country_data['unemployment'], country_limits['unemployment'])
+        if unemployment_correction != 0:
+            country_data['unemployment'] += unemployment_correction
+            corrections['unemployment_correction'] = unemployment_correction
+            self._record_intervention(player_name, current_time)
+        
+        return corrections
+    
+    def _check_bounds(self, current_value, limits):
+        """統一的邊界檢查函數"""
+        # 緊急情況：強制拉回
+        if current_value > limits['emergency_high']:
+            excess = current_value - limits['emergency_high']
+            return -excess * 0.6  # 強制拉回60%的超出部分
+            
+        elif current_value < limits['emergency_low']:
+            deficit = limits['emergency_low'] - current_value
+            return deficit * 0.6  # 強制回升60%的超出部分
+        
+        # 警告情況：溫和調整
+        elif current_value > limits['warning_high']:
+            excess = current_value - limits['warning_high']
+            return -excess * self.intervention_strength  # 溫和調整
+            
+        elif current_value < limits['warning_low']:
+            deficit = limits['warning_low'] - current_value
+            return deficit * self.intervention_strength  # 溫和調整
+        
+        return 0  # 在正常範圍內，不修正
+    
+    def _is_in_cooldown(self, player_name, current_time):
+        """檢查是否在冷卻期間"""
+        if player_name not in self.last_intervention_time:
+            return False
+        
+        time_since_last = current_time - self.last_intervention_time[player_name]
+        return time_since_last < self.intervention_cooldown
+    
+    def _record_intervention(self, player_name, current_time):
+        """記錄干預時間"""
+        self.last_intervention_time[player_name] = current_time
+    
+    def set_intervention_strength(self, strength):
+        """設定干預強度 (0.1-0.5)"""
+        self.intervention_strength = max(0.1, min(0.5, strength))
+    
+    def enable_monitoring(self, enabled=True):
+        """啟用/停用監控"""
+        self.enabled = enabled
+    
+    def get_current_status(self, country_data, country_code):
+        """獲取當前經濟指標狀態"""
+        if country_code not in self.safety_limits:
+            country_limits = self.safety_limits['USA']
+        else:
+            country_limits = self.safety_limits[country_code]
+        
+        indicators = {
+            'gdp_growth': country_data['gdp_growth'],
+            'stock_index': country_data['stock_index'],
+            'inflation': country_data['inflation'],
+            'unemployment': country_data['unemployment']
+        }
+        
+        status = {
+            'gdp_status': 'normal',
+            'stock_status': 'normal',
+            'inflation_status': 'normal',
+            'unemployment_status': 'normal',
+            'warnings': []
+        }
+        
+        indicator_names = {
+            'gdp_growth': 'GDP',
+            'stock_index': '股價',
+            'inflation': '通膨',
+            'unemployment': '失業率'
+        }
+        
+        # 檢查各項指標狀態
+        for indicator, current_value in indicators.items():
+            if indicator not in country_limits:
+                continue
+                
+            limits = country_limits[indicator]
+            status_key = f"{indicator.split('_')[0]}_status"
+            display_name = indicator_names[indicator]
+            
+            if current_value > limits['emergency_high'] or current_value < limits['emergency_low']:
+                status[status_key] = 'emergency'
+                status['warnings'].append(f"{display_name} {current_value:.1f} 處於緊急範圍")
+            elif current_value > limits['warning_high'] or current_value < limits['warning_low']:
+                status[status_key] = 'warning'
+                status['warnings'].append(f"{display_name} {current_value:.1f} 接近警戒線")
+        
+        return status
+
 # 國家配置
 COUNTRY_CONFIGS = {
     'USA': {
@@ -1034,6 +1245,7 @@ def game_timer():
     while True:
         try:
             time.sleep(0.5)
+            current_time = time.time()
             
             for game_id, game in list(games.items()):
                 if not game.game_started or game.is_paused:
@@ -1041,7 +1253,44 @@ def game_timer():
                     
                 # 實時更新經濟指標
                 for player_id, player in game.players.items():
-                    update_realtime_economics(player['country_data'])
+                    country_data = player['country_data']
+                    
+                    # 1. 原有的實時更新邏輯
+                    update_rate = 0.02
+                    country_data['gdp_growth'] += country_data.get('gdp_trend', 0) * update_rate
+                    country_data['inflation'] += country_data.get('inflation_trend', 0) * update_rate
+                    country_data['unemployment'] += country_data.get('unemployment_trend', 0) * update_rate
+                    country_data['confidence'] += country_data.get('confidence_trend', 0) * update_rate
+                    country_data['stock_index'] += country_data.get('stock_index_trend', 0) * update_rate
+                    
+                    # 2. 新增：實時GDP和股價監控
+                    corrections = game.realtime_monitor.check_and_correct_realtime(
+                        country_data, 
+                        player['country_code'],  # 傳入國家代碼
+                        player['name'],
+                        current_time
+                    )
+                    
+                    # 3. 記錄重要的實時干預
+                    if any(corrections.values()):
+                        intervention_msg = []
+                        
+                        if abs(corrections['gdp_correction']) > 0.3:
+                            direction = "調降" if corrections['gdp_correction'] < 0 else "調升"
+                            intervention_msg.append(f"GDP{direction}{abs(corrections['gdp_correction']):.1f}%")
+                        
+                        if abs(corrections['stock_correction']) > 2:
+                            direction = "回調" if corrections['stock_correction'] < 0 else "回升"
+                            intervention_msg.append(f"股價{direction}{abs(corrections['stock_correction']):.1f}點")
+                        
+                        if abs(corrections['inflation_correction']) > 0.2:
+                            direction = "調降" if corrections['inflation_correction'] < 0 else "調升"
+                            intervention_msg.append(f"通膨{direction}{abs(corrections['inflation_correction']):.1f}%")
+                        
+                        if abs(corrections['unemployment_correction']) > 0.3:
+                            direction = "調降" if corrections['unemployment_correction'] < 0 else "調升"
+                            intervention_msg.append(f"失業率{direction}{abs(corrections['unemployment_correction']):.1f}%")
+    
                     
                 # 檢查是否需要推進季度
                 if game.get_quarter_progress() >= 1.0:
@@ -1059,7 +1308,6 @@ def game_timer():
                     }, room=game_id)
                 
                 # 更新政策冷卻時間
-                current_time = time.time()
                 players_data = []
                 
                 for player_id, player in game.players.items():
@@ -1449,16 +1697,16 @@ def handle_interest_rate_change(player, new_rate):
     
     # 利率影響
     if rate_change > 0:  # 升息
-        data['inflation_trend'] -= rate_change * 0.8
-        data['gdp_trend'] -= rate_change * 0.6
-        data['stock_index_trend'] -= rate_change * 8
-        data['unemployment_trend'] += rate_change * 0.4
+        data['inflation_trend'] -= rate_change * 0.4
+        data['gdp_trend'] -= rate_change * 0.3
+        data['stock_index_trend'] -= rate_change * 4
+        data['unemployment_trend'] += rate_change * 0.2
         return True, f"升息 {rate_change:.2f}% 抑制通膨但拖累經濟成長"
     else:  # 降息
-        data['inflation_trend'] -= rate_change * 0.5
-        data['gdp_trend'] -= rate_change * 0.8
-        data['stock_index_trend'] -= rate_change * 10
-        data['unemployment_trend'] += rate_change * 0.3
+        data['inflation_trend'] -= rate_change * 0.25
+        data['gdp_trend'] -= rate_change * 0.4
+        data['stock_index_trend'] -= rate_change * 5
+        data['unemployment_trend'] += rate_change * 0.15
         return True, f"降息 {abs(rate_change):.2f}% 刺激經濟但推高通膨"
 
 def handle_reserve_ratio_change(player, new_ratio):
@@ -1475,14 +1723,14 @@ def handle_reserve_ratio_change(player, new_ratio):
     
     # 準備金率影響
     if ratio_change > 0:  # 提高準備金率
-        data['inflation_trend'] -= ratio_change * 0.3
-        data['gdp_trend'] -= ratio_change * 0.2
-        data['stock_index_trend'] -= ratio_change * 2
+        data['inflation_trend'] -= ratio_change * 0.15
+        data['gdp_trend'] -= ratio_change * 0.1
+        data['stock_index_trend'] -= ratio_change * 1
         return True, f"提高準備金率 {ratio_change:.1f}% 緊縮銀根"
     else:  # 降低準備金率
-        data['inflation_trend'] -= ratio_change * 0.2
-        data['gdp_trend'] -= ratio_change * 0.3
-        data['stock_index_trend'] -= ratio_change * 3
+        data['inflation_trend'] -= ratio_change * 0.1
+        data['gdp_trend'] -= ratio_change * 0.15
+        data['stock_index_trend'] -= ratio_change * 15
         return True, f"降低準備金率 {abs(ratio_change):.1f}% 釋放流動性"
 
 def handle_fiscal_policy(player, policy_type):
@@ -1490,27 +1738,27 @@ def handle_fiscal_policy(player, policy_type):
     data = player['country_data']
     
     if policy_type == 'increase_spending':
-        if data['gov_spending_level'] >= 3:
+        if data['gov_spending_level'] >= 4:
             return False, "政府支出已達上限，財政負擔過重"
         
-        data['gov_spending_level'] += 1
-        data['gdp_trend'] += 1.2
-        data['unemployment_trend'] -= 0.8
-        data['confidence_trend'] += 3
-        data['fiscal_deficit'] += 1.5
-        data['inflation_trend'] += 0.4
+        data['gov_spending_level'] += 0.5
+        data['gdp_trend'] += 0.6
+        data['unemployment_trend'] -= 0.4
+        data['confidence_trend'] += 1.5
+        data['fiscal_deficit'] += 0.75
+        data['inflation_trend'] += 0.2
         
         return True, "擴大政府支出刺激經濟，但財政赤字惡化"
         
     elif policy_type == 'decrease_spending':
-        if data['gov_spending_level'] <= -2:
+        if data['gov_spending_level'] <= -4:
             return False, "政府支出已大幅削減，無法再進一步緊縮"
         
-        data['gov_spending_level'] -= 1
-        data['gdp_trend'] -= 0.8
-        data['unemployment_trend'] += 0.6
-        data['confidence_trend'] -= 2
-        data['fiscal_deficit'] -= 1.0
+        data['gov_spending_level'] -= 0.5
+        data['gdp_trend'] -= 0.4
+        data['unemployment_trend'] += 0.3
+        data['confidence_trend'] -= 1
+        data['fiscal_deficit'] -= 0.5
         
         return True, "削減政府支出改善財政，但拖累經濟成長"
 
@@ -1519,26 +1767,26 @@ def handle_quantitative_easing(player, direction):
     data = player['country_data']
     
     if direction == 'easing':  # QE
-        if data['qe_level'] >= 3:
+        if data['qe_level'] >= 4:
             return False, "量化寬鬆已達極限，市場邊際效應遞減"
         
-        data['qe_level'] += 1
-        data['stock_index_trend'] += 8
-        data['gdp_trend'] += 0.6
-        data['inflation_trend'] += 0.8
-        data['confidence_trend'] += 4
+        data['qe_level'] += 0.5
+        data['stock_index_trend'] += 4
+        data['gdp_trend'] += 0.3
+        data['inflation_trend'] += 0.4
+        data['confidence_trend'] += 2
         
         return True, "實施量化寬鬆，資產價格上漲但通膨壓力上升"
         
     elif direction == 'tightening':  # QT
-        if data['qe_level'] <= -1:
+        if data['qe_level'] <= -4:
             return False, "緊縮政策已實施，無法進一步收緊"
         
-        data['qe_level'] -= 1
-        data['stock_index_trend'] -= 12
-        data['gdp_trend'] -= 0.4
-        data['inflation_trend'] -= 0.6
-        data['confidence_trend'] -= 6
+        data['qe_level'] -= 0.5
+        data['stock_index_trend'] -= 6
+        data['gdp_trend'] -= 0.2
+        data['inflation_trend'] -= 0.3
+        data['confidence_trend'] -= 3
         
         return True, "實施量化緊縮，控制通膨但資產價格承壓"
 
@@ -1555,7 +1803,7 @@ def handle_cash_distribution(player):
     data['confidence'] += 25
     data['fiscal_deficit'] += 5.0
     data['gdp_trend'] += 0.5
-    data['stock_index_trend'] += 1.2
+    data['stock_index_trend'] += 1
     data['inflation_trend'] += 0.4
     data['cash_distribution_cooldown'] = 4
     
